@@ -1,6 +1,6 @@
 # minefly
 
-**A real fruit-fly brain plays Minecraft.**
+**A real fruit-fly brain plays Minecraft.** (made with claude)
 
 minefly uses the complete *Drosophila* whole-brain connectome (FlyWire v783, ~139,000 neurons and their real synaptic
 connections) as the only decision logic for a Minecraft player. Real sensory neurons go in, real descending (motor)
