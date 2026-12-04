@@ -1,0 +1,346 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fly Brain Activity</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #05060a; color: #e6e6e6; font-family: -apple-system, sans-serif; overflow: hidden; height: 100%; }
+  #scene { position: fixed; inset: 0; }
+  #panel {
+    position: fixed; top: 16px; left: 16px; width: 260px;
+    background: rgba(11,14,20,0.82); border: 1px solid #232838; border-radius: 8px;
+    padding: 14px; backdrop-filter: blur(4px);
+  }
+  h1 { font-size: 14px; font-weight: 600; color: #8fb3ff; margin: 0 0 2px; }
+  #status { font-size: 11px; color: #7a8296; margin-bottom: 12px; }
+  .bar-row { display: flex; align-items: center; margin-bottom: 6px; }
+  .bar-label { width: 118px; font-size: 10.5px; color: #c8ccd6; flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { flex: 1; height: 12px; background: #161a24; border-radius: 3px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #3a5ba0, #ff8c42); transition: width 0.12s linear; }
+  .bar-value { width: 34px; text-align: right; font-size: 10px; color: #7a8296; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  #hint { position: fixed; bottom: 12px; left: 16px; font-size: 11px; color: #55596a; }
+  #pointCount { position: fixed; bottom: 12px; right: 16px; font-size: 11px; color: #55596a; }
+  #colorModeRow { display: flex; gap: 6px; margin-bottom: 12px; }
+  .mode-btn {
+    flex: 1; font-size: 11px; padding: 5px 0; border-radius: 5px; border: 1px solid #2c3244;
+    background: #161a24; color: #9aa1b5; cursor: pointer; text-align: center;
+  }
+  .mode-btn.active { background: #2b3a5c; color: #cfe0ff; border-color: #4a6bb0; }
+  #legend { position: fixed; top: 16px; right: 16px; width: 190px;
+    background: rgba(11,14,20,0.82); border: 1px solid #232838; border-radius: 8px;
+    padding: 12px; backdrop-filter: blur(4px); font-size: 11px;
+  }
+  .legend-row { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; cursor: pointer; }
+  .legend-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+  .legend-label { color: #c8ccd6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .legend-label:hover { color: #fff; text-decoration: underline; }
+  .legend-desc { display: none; color: #8a91a8; font-size: 10.5px; line-height: 1.4; margin: -2px 0 8px 17px; }
+  .legend-desc.open { display: block; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="panel">
+  <h1>Fly Brain Activity — Live</h1>
+  <div id="status">connecting to ws://localhost:8766 ...</div>
+  <div id="colorModeRow">
+    <div class="mode-btn active" id="modeActivity">Activity</div>
+    <div class="mode-btn" id="modeRegion">Region</div>
+  </div>
+  <div id="bars"></div>
+</div>
+<div id="legend" hidden></div>
+<div id="hint">drag to rotate · scroll to zoom</div>
+<div id="pointCount"></div>
+
+<script>
+const REGION_ORDER_HINT = [
+  'optic_lobe_l', 'optic_lobe_r',
+  'antennal_lobe_l', 'antennal_lobe_r',
+  'central_complex',
+  'mushroom_body_l', 'mushroom_body_r',
+  'lateral_horn_l', 'lateral_horn_r',
+  'subesophageal_zone',
+  'mechanosensory_center_l', 'mechanosensory_center_r',
+  'descending_l', 'descending_r',
+  'other_central'
+];
+const VIZ_TAG_POSITIONS = 1;
+const VIZ_TAG_ACTIVITY = 2;
+const VIZ_TAG_EDGES = 3;
+const VIZ_TAG_REGION_IDS = 4;
+
+// ---------- heatmap panel ----------
+const barsEl = document.getElementById('bars');
+const statusEl = document.getElementById('status');
+const barEls = {};
+let maxSeenRegion = 1e-3;
+
+function ensureBar(region) {
+  if (barEls[region]) return barEls[region];
+  const row = document.createElement('div');
+  row.className = 'bar-row';
+  row.innerHTML = `<div class="bar-label">${region}</div><div class="bar-track"><div class="bar-fill" style="width:0%"></div></div><div class="bar-value">0.00</div>`;
+  barsEl.appendChild(row);
+  const entry = { fill: row.querySelector('.bar-fill'), value: row.querySelector('.bar-value') };
+  barEls[region] = entry;
+  return entry;
+}
+
+function renderRegions(regions) {
+  const keys = Object.keys(regions).sort((a, b) => {
+    const ia = REGION_ORDER_HINT.indexOf(a), ib = REGION_ORDER_HINT.indexOf(b);
+    if (ia === -1 && ib === -1) return a.localeCompare(b);
+    if (ia === -1) return 1;
+    if (ib === -1) return -1;
+    return ia - ib;
+  });
+  maxSeenRegion = Math.max(maxSeenRegion * 0.995, ...Object.values(regions));
+  for (const region of keys) {
+    const entry = ensureBar(region);
+    const v = regions[region];
+    entry.fill.style.width = Math.min(100, (v / maxSeenRegion) * 100) + '%';
+    entry.value.textContent = v.toFixed(2);
+  }
+}
+
+// ---------- three.js point cloud ----------
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 5000);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+let points = null;
+let colorAttr = null;
+let maxSeenActivity = 1.0;
+let normalizedPositions = null; // Float32Array, filled once positions arrive
+let edgeLines = null;
+let regionIds = null;   // Int32Array, one per neuron
+let regionNames = null; // array of strings, indexed by region id
+let colorMode = 'activity';
+
+function regionColor(id, count) {
+  // Evenly spaced hues around the wheel - distinct at a glance regardless of how
+  // many regions there are, no hand-picked palette needed.
+  const hue = (id / Math.max(count, 1)) * 360;
+  return new THREE.Color(`hsl(${hue}, 70%, 55%)`);
+}
+
+function applyRegionColors() {
+  if (!colorAttr || !regionIds || !regionNames) return;
+  const arr = colorAttr.array;
+  const cache = regionNames.map((_, id) => regionColor(id, regionNames.length));
+  for (let i = 0; i < regionIds.length; i++) {
+    const c = cache[regionIds[i]] || cache[0];
+    arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b;
+  }
+  colorAttr.needsUpdate = true;
+}
+
+// Real neuroanatomical role of each region - keyed by name with the _l/_r side
+// suffix stripped, since left/right share the same function.
+const REGION_DESCRIPTIONS = {
+  optic_lobe: 'Erste Stufen der visuellen Verarbeitung - nimmt Input von den Facettenaugen (Photorezeptoren) auf und verarbeitet Licht/Bewegung, bevor Signale ins Zentralhirn weitergehen.',
+  antennal_lobe: 'Erste Verarbeitungsstufe für Gerüche, vergleichbar mit dem Riechkolben (olfactory bulb) bei Wirbeltieren. Bekommt Input von den Riechrezeptoren der Antennen.',
+  central_complex: 'Zentrum für räumliche Orientierung und Navigation - hilft der Fliege, Blickrichtung, Kurs und Position im Raum zu verfolgen.',
+  mushroom_body: 'Lern- und Gedächtniszentrum. Hier sitzt der echte Dopamin-Lernmechanismus dieses Projekts: Kenyon-Zellen verbinden sich mit MBON-Ausgabeneuronen, moduliert durch die PAM- (Belohnung) und PPL1- (Bestrafung) Neuronen.',
+  lateral_horn: 'Verarbeitet angeborene, nicht gelernte Reaktionen auf Gerüche - eng mit dem Antennallobus verbunden, aber ohne Lernfunktion.',
+  subesophageal_zone: 'Verarbeitet Geschmack und steuert Fress-/Schluckverhalten - grob vergleichbar mit dem Hirnstamm bei Wirbeltieren.',
+  mechanosensory_center: 'Verarbeitet Tast- und Vibrationsreize (z.B. von Beinen/Antennen). Hier läuft unser Kollisions-/Kanten-Signal (mechanosensorischer Kanal) ein.',
+  other_central: 'Sammelbegriff für zentrale Hirnregionen, die in dieser vereinfachten Einteilung keiner der anderen groben Kategorien zugeordnet wurden (z.B. weitere integrative Areale des Zentralhirns).',
+};
+
+function describeRegion(name) {
+  const base = name.replace(/_(l|r)$/, '');
+  const side = name.endsWith('_l') ? ' (linke Seite)' : name.endsWith('_r') ? ' (rechte Seite)' : '';
+  const desc = REGION_DESCRIPTIONS[base] || 'Keine Beschreibung hinterlegt.';
+  return desc + side;
+}
+
+function renderLegend() {
+  const legendEl = document.getElementById('legend');
+  if (!regionNames) { legendEl.hidden = true; return; }
+  legendEl.innerHTML = regionNames.map((name, id) => {
+    const c = regionColor(id, regionNames.length);
+    const hex = '#' + c.getHexString();
+    return `<div class="legend-row" data-name="${name}"><div class="legend-swatch" style="background:${hex}"></div><div class="legend-label">${name}</div></div>` +
+           `<div class="legend-desc" data-desc-for="${name}">${describeRegion(name)}</div>`;
+  }).join('');
+  legendEl.hidden = colorMode !== 'region';
+  legendEl.querySelectorAll('.legend-row').forEach((row) => {
+    row.addEventListener('click', () => {
+      const desc = legendEl.querySelector(`[data-desc-for="${row.dataset.name}"]`);
+      if (desc) desc.classList.toggle('open');
+    });
+  });
+}
+
+function setColorMode(mode) {
+  colorMode = mode;
+  document.getElementById('modeActivity').classList.toggle('active', mode === 'activity');
+  document.getElementById('modeRegion').classList.toggle('active', mode === 'region');
+  document.getElementById('legend').hidden = mode !== 'region';
+  if (mode === 'region') applyRegionColors();
+}
+document.getElementById('modeActivity').addEventListener('click', () => setColorMode('activity'));
+document.getElementById('modeRegion').addEventListener('click', () => setColorMode('region'));
+
+// minimal hand-rolled orbit camera (drag to rotate, wheel to zoom) - no addon needed
+let radius = 400, theta = Math.PI / 2, phi = Math.PI / 2.2, target = new THREE.Vector3();
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener('mousedown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+window.addEventListener('mouseup', () => { dragging = false; });
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  theta += dx * 0.005;
+  phi = Math.min(Math.PI - 0.05, Math.max(0.05, phi - dy * 0.005));
+});
+canvas.addEventListener('wheel', (e) => {
+  radius = Math.min(3000, Math.max(20, radius * (1 + e.deltaY * 0.001)));
+  e.preventDefault();
+}, { passive: false });
+
+function updateCamera() {
+  camera.position.set(
+    target.x + radius * Math.sin(phi) * Math.cos(theta),
+    target.y + radius * Math.cos(phi),
+    target.z + radius * Math.sin(phi) * Math.sin(theta)
+  );
+  camera.lookAt(target);
+}
+
+function buildPointCloud(rawPositions) {
+  const n = rawPositions.length / 3;
+  document.getElementById('pointCount').textContent = n.toLocaleString() + ' neurons';
+
+  // Center and scale client-side, per axis independently. The FAFB EM
+  // reconstruction is strongly anisotropic (the section-cutting axis has a much
+  // smaller native coordinate range than the other two) - a single uniform scale
+  // factor derived from the largest axis span squashes the other axes into a thin
+  // pancake instead of showing the brain's actual rounded 3D shape. Normalizing
+  // each axis independently trades true-to-scale proportions for an interpretable
+  // 3D shape, which is what this view is for.
+  let min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) {
+    for (let a = 0; a < 3; a++) {
+      const v = rawPositions[i * 3 + a];
+      if (v < min[a]) min[a] = v;
+      if (v > max[a]) max[a] = v;
+    }
+  }
+  const TARGET_HALF_EXTENT = 150;
+  const center = min.map((m, a) => (m + max[a]) / 2);
+  const axisScale = min.map((m, a) => TARGET_HALF_EXTENT / (((max[a] - m) || 1) / 2));
+
+  const positions = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    for (let a = 0; a < 3; a++) {
+      positions[i * 3 + a] = (rawPositions[i * 3 + a] - center[a]) * axisScale[a];
+    }
+  }
+  normalizedPositions = positions;
+
+  const colors = new Float32Array(n * 3); // starts black, filled in on first activity frame
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  colorAttr = new THREE.BufferAttribute(colors, 3);
+  geometry.setAttribute('color', colorAttr);
+
+  const material = new THREE.PointsMaterial({ size: 1.6, vertexColors: true, sizeAttenuation: true });
+  points = new THREE.Points(geometry, material);
+  scene.add(points);
+
+  radius = TARGET_HALF_EXTENT * 2.2;
+  if (colorMode === 'region') applyRegionColors();
+}
+
+function updateEdges(edgeIndices) {
+  if (!normalizedPositions) return;
+  const nEdges = edgeIndices.length / 2;
+  const linePositions = new Float32Array(nEdges * 2 * 3);
+  for (let e = 0; e < nEdges; e++) {
+    const pre = edgeIndices[e * 2], post = edgeIndices[e * 2 + 1];
+    for (let a = 0; a < 3; a++) {
+      linePositions[e * 6 + a] = normalizedPositions[pre * 3 + a];
+      linePositions[e * 6 + 3 + a] = normalizedPositions[post * 3 + a];
+    }
+  }
+  if (edgeLines) {
+    scene.remove(edgeLines);
+    edgeLines.geometry.dispose();
+    edgeLines.material.dispose();
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+  const material = new THREE.LineBasicMaterial({ color: 0xffb066, transparent: true, opacity: 0.18 });
+  edgeLines = new THREE.LineSegments(geometry, material);
+  scene.add(edgeLines);
+}
+
+function updateActivity(activity) {
+  if (!colorAttr || colorMode !== 'activity') return;
+  const n = activity.length;
+  maxSeenActivity = Math.max(maxSeenActivity * 0.98, ...activity.length > 20000 ? [percentileMax(activity)] : activity);
+  const arr = colorAttr.array;
+  for (let i = 0; i < n; i++) {
+    const t = Math.sqrt(Math.min(1, activity[i] / maxSeenActivity)); // sqrt: better dynamic range, most neurons sit near baseline
+    // dark blue (idle) -> orange/yellow (active)
+    arr[i * 3] = 0.05 + t * 0.95;
+    arr[i * 3 + 1] = 0.05 + t * 0.55;
+    arr[i * 3 + 2] = 0.15 + (1 - t) * 0.35;
+  }
+  colorAttr.needsUpdate = true;
+}
+
+// avoid Math.max(...activity) spreading 139k args (stack risk) - sample instead
+function percentileMax(activity) {
+  let m = 0;
+  for (let i = 0; i < activity.length; i += 7) if (activity[i] > m) m = activity[i];
+  return m || 1e-3;
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  updateCamera();
+  renderer.render(scene, camera);
+}
+animate();
+
+// ---------- websocket ----------
+function connect() {
+  const ws = new WebSocket('ws://localhost:8766');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { statusEl.textContent = 'connected'; };
+  ws.onclose = () => { statusEl.textContent = 'disconnected, retrying in 1s ...'; setTimeout(connect, 1000); };
+  ws.onerror = () => { statusEl.textContent = 'connection error'; };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      const msg = JSON.parse(ev.data);
+      if (msg.kind === 'regions') renderRegions(msg.regions);
+      else if (msg.kind === 'region_names') { regionNames = msg.names; renderLegend(); if (colorMode === 'region') applyRegionColors(); }
+      return;
+    }
+    const view = new DataView(ev.data);
+    const tag = view.getUint32(0, true);
+    if (tag === VIZ_TAG_POSITIONS) buildPointCloud(new Float32Array(ev.data, 4));
+    else if (tag === VIZ_TAG_ACTIVITY) updateActivity(new Float32Array(ev.data, 4));
+    else if (tag === VIZ_TAG_EDGES) updateEdges(new Int32Array(ev.data, 4));
+    else if (tag === VIZ_TAG_REGION_IDS) { regionIds = new Int32Array(ev.data, 4); if (colorMode === 'region') applyRegionColors(); }
+  };
+}
+connect();
+</script>
+</body>
+</html>

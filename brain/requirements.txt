@@ -1,0 +1,6 @@
+pandas
+pyarrow
+scipy
+websockets
+requests
+matplotlib
